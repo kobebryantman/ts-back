@@ -52,6 +52,12 @@ export interface IMediasoupService {
   getRoomInfo(roomId: string): Promise<RoomInfoDto>;
   joinRoom(roomId: string, peerId: string): void;
   leaveRoom(roomId: string, peerId: string): void;
+  
+  // Room management
+  addProducerToRoom(roomId: string, producerId: string, kind: 'audio' | 'video' | 'screen', peerId: string): void;
+  removeProducerFromRoom(roomId: string, producerId: string): void;
+  addConsumerToRoom(roomId: string, consumerId: string): void;
+  removeConsumerFromRoom(roomId: string, consumerId: string): void;
 
   onWorkerClosed(worker: Worker): void;
   onRouterClosed(router: Router): void;
