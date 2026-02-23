@@ -21,28 +21,7 @@ export class MediasoupController {
     private readonly mediasoupGateway: MediasoupGateway,
   ) {}
 
-  @Get('router-rtp-capabilities')
-  async getRouterRtpCapabilities() {
-    this.logger.log('========================================');
-    this.logger.log('📡 GET /api/mediasoup/router-rtp-capabilities');
-    this.logger.log('========================================');
-    try {
-      const rtpCapabilities =
-        await this.mediasoupService.getRouterRtpCapabilities();
-      this.logger.log('✅ Router RTP capabilities retrieved successfully');
-      return {
-        success: true,
-        data: rtpCapabilities,
-      };
-    } catch (error) {
-      this.logger.error('❌ Failed to get router RTP capabilities', error);
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      };
-    }
-  }
-
+  // 创建传输通道（用于发送或接收媒体流）
   @Post('create-transport')
   async createTransport(@Body() createTransportDto: CreateTransportDto) {
     try {
@@ -52,23 +31,18 @@ export class MediasoupController {
         createTransportDto.roomId,
         createTransportDto.peerId,
       );
-
-      // Cast to WebRtcTransport to access specific properties
       const webRtcTransport = transport as WebRtcTransport;
-
       const response: TransportResponseDto = {
         id: transport.id,
         iceParameters: webRtcTransport.iceParameters,
         iceCandidates: webRtcTransport.iceCandidates,
         dtlsParameters: webRtcTransport.dtlsParameters,
       };
-
       return {
         success: true,
         data: response,
       };
     } catch (error) {
-      this.logger.error('Failed to create transport', error);
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -76,12 +50,29 @@ export class MediasoupController {
     }
   }
 
+  // 获取路由器RTP能力（获取支持的媒体编解码器）
+  @Get('router-rtp-capabilities')
+  async getRouterRtpCapabilities() {
+    try {
+      const rtpCapabilities =
+        await this.mediasoupService.getRouterRtpCapabilities();
+      return {
+        success: true,
+        data: rtpCapabilities,
+      };
+    } catch (error) {
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : 'Unknown error',
+      };
+    }
+  }
+
+  // 连接传输通道（建立DTLS连接）
   @Post('connect-transport')
   async connectTransport(@Body() connectTransportDto: ConnectTransportDto) {
-    this.logger.log('========================================');
     this.logger.log('🔗 POST /api/mediasoup/connect-transport');
     this.logger.log(`   - Transport ID: ${connectTransportDto.transportId}`);
-    this.logger.log('========================================');
     try {
       await this.mediasoupService.connectTransport(
         connectTransportDto.transportId,
@@ -104,15 +95,9 @@ export class MediasoupController {
     }
   }
 
+  // 创建生产者（发送媒体流到服务器）
   @Post('create-producer')
   async createProducer(@Body() createProducerDto: CreateProducerDto) {
-    this.logger.log('========================================');
-    this.logger.log('🎬 POST /api/mediasoup/create-producer');
-    this.logger.log(`   - Transport ID: ${createProducerDto.transportId}`);
-    this.logger.log(`   - Kind: ${createProducerDto.kind}`);
-    this.logger.log(`   - Room ID: ${createProducerDto.roomId}`);
-    this.logger.log(`   - Peer ID: ${createProducerDto.peerId}`);
-    this.logger.log('========================================');
     try {
       const producer = await this.mediasoupService.createProducer(
         createProducerDto.transportId,
@@ -121,20 +106,10 @@ export class MediasoupController {
         createProducerDto.roomId,
         createProducerDto.peerId,
       );
-
-      this.logger.log(`🔍 [DEBUG] Producer object:`, {
-        id: producer.id,
-        kind: producer.kind,
-        type: typeof producer,
-      });
-
       const response: ProducerResponseDto = {
         id: producer.id,
         kind: producer.kind,
       };
-
-      this.logger.log(`🔍 [DEBUG] Response DTO:`, response);
-
       // 广播 new-producer 事件到房间内的其他用户
       // 使用原始 kind（可能是 'screen'）而不是 producer.kind（只能是 'audio' 或 'video'）
       await this.mediasoupGateway.broadcastToRoom(
@@ -147,14 +122,11 @@ export class MediasoupController {
           kind: createProducerDto.kind,
         },
       );
-
-      this.logger.log(`✅ Producer created successfully: ${producer.id}`);
       return {
         success: true,
         data: response,
       };
     } catch (error) {
-      this.logger.error('❌ Failed to create producer', error);
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
@@ -162,6 +134,7 @@ export class MediasoupController {
     }
   }
 
+  // 创建消费者（从服务器接收媒体流）
   @Post('create-consumer')
   async createConsumer(@Body() createConsumerDto: CreateConsumerDto) {
     try {
@@ -199,6 +172,7 @@ export class MediasoupController {
     }
   }
 
+  // 暂停生产者（停止发送媒体流）
   @Post('pause-producer/:producerId')
   async pauseProducer(@Param('producerId') producerId: string) {
     this.logger.log('========================================');
@@ -221,6 +195,7 @@ export class MediasoupController {
     }
   }
 
+  // 恢复生产者（继续发送媒体流）
   @Post('resume-producer/:producerId')
   async resumeProducer(@Param('producerId') producerId: string) {
     this.logger.log('========================================');
@@ -243,6 +218,7 @@ export class MediasoupController {
     }
   }
 
+  // 关闭生产者（停止并清理媒体流）
   @Post('close-producer/:producerId')
   async closeProducer(@Param('producerId') producerId: string) {
     this.logger.log('========================================');
@@ -265,6 +241,7 @@ export class MediasoupController {
     }
   }
 
+  // 暂停消费者（停止接收媒体流）
   @Post('pause-consumer/:consumerId')
   async pauseConsumer(@Param('consumerId') consumerId: string) {
     this.logger.log('========================================');
@@ -287,6 +264,7 @@ export class MediasoupController {
     }
   }
 
+  // 恢复消费者（继续接收媒体流）
   @Post('resume-consumer/:consumerId')
   async resumeConsumer(@Param('consumerId') consumerId: string) {
     this.logger.log('========================================');
@@ -309,6 +287,7 @@ export class MediasoupController {
     }
   }
 
+  // 关闭消费者（停止并清理媒体流）
   @Post('close-consumer/:consumerId')
   async closeConsumer(@Param('consumerId') consumerId: string) {
     this.logger.log('========================================');
@@ -331,6 +310,7 @@ export class MediasoupController {
     }
   }
 
+  // 获取房间信息（查看房间内的参与者、传输通道、生产者和消费者）
   @Get('room-info/:roomId')
   async getRoomInfo(@Param('roomId') roomId: string) {
     this.logger.log('========================================');
@@ -360,6 +340,7 @@ export class MediasoupController {
     }
   }
 
+  // 加入房间（用户加入面试房间）
   @Post('join-room/:roomId/:peerId')
   async joinRoom(
     @Param('roomId') roomId: string,
@@ -392,6 +373,7 @@ export class MediasoupController {
     }
   }
 
+  // 离开房间（用户离开面试房间）
   @Post('leave-room/:roomId/:peerId')
   async leaveRoom(
     @Param('roomId') roomId: string,

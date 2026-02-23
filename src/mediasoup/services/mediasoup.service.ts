@@ -29,226 +29,170 @@ export class MediasoupService
   private producers = new Map<string, Producer>();
   private consumers = new Map<string, Consumer>();
   private rooms = new Map<string, RoomInfo>();
-  private peerRooms = new Map<string, string>(); // peerId -> roomId
-  private transportPeers = new Map<string, string>(); // transportId -> peerId
+  private peerRooms = new Map<string, string>();
+  private transportPeers = new Map<string, string>();
+  // 记录每个 peer 的所有资源
+  private peerTransports = new Map<string, Set<string>>(); // peerId -> Set<transportId>
+  private peerProducers = new Map<string, Set<string>>(); // peerId -> Set<producerId>
+  private peerConsumers = new Map<string, Set<string>>(); // peerId -> Set<consumerId>
 
+  // 初始化 Mediasoup Worker（创建媒体处理工作进程）
   async onModuleInit() {
-    this.logger.log('========================================');
-    this.logger.log('🔧 Initializing Mediasoup Service...');
-    this.logger.log('========================================');
     await this.initializeWorker();
     await this.createRouter();
-    this.logger.log('========================================');
-    this.logger.log('✅ Mediasoup Service initialized successfully');
-    this.logger.log('========================================');
+    this.logger.log('Mediasoup service initialized');
   }
 
+  // 清理资源（关闭 Worker）
   onModuleDestroy() {
     this.cleanup();
   }
 
+  // 初始化 Worker（创建媒体处理工作进程）
   private async initializeWorker() {
-    try {
-      this.logger.log('📦 Creating Mediasoup worker...');
-      this.logger.log(`   - RTC Port Range: 10000-20000`);
-      this.logger.log(`   - Log Level: warn`);
-      
-      this.worker = await mediasoup.createWorker({
-        logLevel: 'warn',
-        rtcMinPort: 10000,
-        rtcMaxPort: 20000,
-      });
+    this.worker = await mediasoup.createWorker({
+      logLevel: 'warn',
+      rtcMinPort: 10000,
+      rtcMaxPort: 20000,
+    });
 
-      this.worker.on('died', () => {
-        this.logger.error('💀 Mediasoup worker died unexpectedly!');
-        process.exit(1);
-      });
-
-      this.logger.log('✅ Mediasoup worker initialized successfully');
-    } catch (error) {
-      this.logger.error('❌ Failed to initialize mediasoup worker', error);
-      throw error;
-    }
+    this.worker.on('died', () => {
+      this.logger.error('Mediasoup worker died');
+      process.exit(1);
+    });
   }
 
+  // 创建路由器（用于管理媒体流的转发）
   private async createRouter() {
-    try {
-      this.logger.log('🌐 Creating Mediasoup router...');
-      
-      const mediaCodecs = [
-        {
-          kind: 'audio' as const,
-          mimeType: 'audio/opus',
-          clockRate: 48000,
-          channels: 2,
-        },
-        {
-          kind: 'audio' as const,
-          mimeType: 'audio/PCMU',
-          clockRate: 8000,
-          channels: 1,
-        },
-        {
-          kind: 'audio' as const,
-          mimeType: 'audio/PCMA',
-          clockRate: 8000,
-          channels: 1,
-        },
-        {
-          kind: 'video' as const,
-          mimeType: 'video/VP8',
-          clockRate: 90000,
-          parameters: {
-            'x-google-start-bitrate': 1000,
-          },
-        },
-      ];
+    const mediaCodecs = [
+      {
+        kind: 'audio' as const,
+        mimeType: 'audio/opus',
+        clockRate: 48000,
+        channels: 2,
+      },
+      {
+        kind: 'audio' as const,
+        mimeType: 'audio/PCMU',
+        clockRate: 8000,
+        channels: 1,
+      },
+      {
+        kind: 'audio' as const,
+        mimeType: 'audio/PCMA',
+        clockRate: 8000,
+        channels: 1,
+      },
+      { kind: 'video' as const, mimeType: 'video/VP8', clockRate: 90000 },
+      { kind: 'video' as const, mimeType: 'video/VP9', clockRate: 90000 },
+      { kind: 'video' as const, mimeType: 'video/H264', clockRate: 90000 },
+    ];
 
-      this.router = await this.worker.createRouter({ mediaCodecs });
-      this.logger.log('✅ Mediasoup router created successfully');
-      this.logger.log(`   - Audio Codec: audio/opus (48000 Hz, 2 channels)`);
-      this.logger.log(`   - Audio Codec: audio/PCMU (8000 Hz, 1 channel)`);
-      this.logger.log(`   - Audio Codec: audio/PCMA (8000 Hz, 1 channel)`);
-      this.logger.log(`   - Video Codec: video/VP8 (90000 Hz)`);
-    } catch (error) {
-      this.logger.error('❌ Failed to create mediasoup router', error);
-      throw error;
-    }
+    this.router = await this.worker.createRouter({ mediaCodecs });
   }
 
-  getWorker(): Promise<Worker> {
-    return Promise.resolve(this.worker);
+  // 获取 Worker
+  async getWorker(): Promise<Worker> {
+    return this.worker;
   }
 
-  getRouter(): Promise<Router> {
-    return Promise.resolve(this.router);
+  // 获取 Router
+  async getRouter(): Promise<Router> {
+    return this.router;
   }
 
+  // 获取路由器RTP能力（获取支持的媒体编解码器）
+  getRouterRtpCapabilities(): Promise<RtpCapabilities> {
+    return Promise.resolve(this.router.rtpCapabilities);
+  }
+
+  // 创建传输通道（用于发送或接收媒体流）
   async createTransport(
     transportType: 'webRtc' | 'plain',
     direction: 'send' | 'recv',
     roomId: string,
     peerId: string,
-  ): Promise<Transport> {
-    try {
-      this.logger.log(`� Creating ${transportType} transport (${direction})...`);
-      this.logger.log(`   - Room ID: ${roomId}`);
-      this.logger.log(`   - Peer ID: ${peerId}`);
-      
-      let transport: Transport;
+  ) {
+    const webRtcTransportOptions = {
+      listenIps: [{ ip: '0.0.0.0', announcedIp: '127.0.0.1' }],
+      enableUdp: true,
+      enableTcp: true,
+      preferUdp: true,
+    };
+    const plainTransportOptions = {
+      listenIp: '0.0.0.0',
+      announcedIp: '127.0.0.1',
+      enableUdp: true,
+      enableTcp: true,
+    };
+    const transport =
+      transportType === 'webRtc'
+        ? await this.router.createWebRtcTransport(webRtcTransportOptions)
+        : await this.router.createPlainTransport(plainTransportOptions);
+    this.transports.set(transport.id, transport);
+    this.addTransportToRoom(roomId, transport.id);
+    this.transportPeers.set(transport.id, peerId);
 
-      if (transportType === 'webRtc') {
-        if (direction === 'send') {
-          transport = await this.router.createWebRtcTransport({
-            listenIps: [{ ip: '127.0.0.1' }],
-            enableUdp: true,
-            enableTcp: true,
-            preferUdp: true,
-          });
-        } else {
-          transport = await this.router.createWebRtcTransport({
-            listenIps: [{ ip: '127.0.0.1' }],
-            enableUdp: true,
-            enableTcp: true,
-            preferUdp: true,
-          });
+    // 记录 peer 的 transport
+    if (!this.peerTransports.has(peerId)) {
+      this.peerTransports.set(peerId, new Set());
+    }
+    this.peerTransports.get(peerId)!.add(transport.id);
+
+    if ('on' in transport) {
+      (transport as any).on('transportclose', () => {
+        this.transports.delete(transport.id);
+        const peerId = this.transportPeers.get(transport.id);
+        if (peerId) {
+          this.peerTransports.get(peerId)?.delete(transport.id);
+          this.transportPeers.delete(transport.id);
         }
-      } else {
-        transport = await this.router.createPlainTransport({
-          listenIp: { ip: '127.0.0.1' },
-        });
-      }
-
-      this.transports.set(transport.id, transport);
-      this.transportPeers.set(transport.id, peerId);
-
-      this.addTransportToRoom(roomId, transport.id);
-
-      transport.on('@close', () => {
-        this.onTransportClosed(transport);
       });
-
-      this.logger.log(`✅ Created ${transportType} transport (${direction}): ${transport.id}`);
-      this.logger.log(`   - Total transports: ${this.transports.size}`);
-      return transport;
-    } catch (error) {
-      this.logger.error(`❌ Failed to create ${transportType} transport`, error);
-      throw error;
     }
+    return transport;
   }
 
-  async connectTransport(
-    transportId: string,
-    dtlsParameters: DtlsParameters,
-  ): Promise<void> {
-    try {
-      this.logger.log(`🔗 Connecting transport: ${transportId}...`);
-      const transport = this.transports.get(transportId);
-      if (!transport) {
-        throw new Error('Transport not found');
-      }
-
-      await transport.connect({ dtlsParameters });
-      this.logger.log(`✅ Connected transport: ${transportId}`);
-    } catch (error) {
-      this.logger.error(`❌ Failed to connect transport: ${transportId}`, error);
-      throw error;
-    }
+  // 连接传输通道（建立DTLS连接）
+  async connectTransport(transportId: string, dtlsParameters: DtlsParameters) {
+    const transport = this.transports.get(transportId);
+    if (!transport) throw new Error('Transport not found');
+    await transport.connect({ dtlsParameters });
   }
 
+  // 创建生产者（发送媒体流到服务器）
   async createProducer(
     transportId: string,
     rtpParameters: RtpParameters,
     kind: 'audio' | 'video' | 'screen',
     roomId: string,
     peerId: string,
-  ): Promise<Producer> {
-    try {
-      const transport = this.transports.get(transportId);
-      if (!transport) {
-        throw new Error('Transport not found');
-      }
+  ) {
+    const transport = this.transports.get(transportId);
+    if (!transport) throw new Error('Transport not found');
+    const actualKind = kind === 'screen' ? 'video' : kind;
+    const producer = await transport.produce({
+      kind: actualKind,
+      rtpParameters,
+    });
+    this.producers.set(producer.id, producer);
+    this.addProducerToRoomInternal(roomId, producer.id, kind, peerId);
 
-      // mediasoup 只支持 'audio' 和 'video'，screen 也是一种 video
-      const actualKind = kind === 'screen' ? 'video' : kind;
-
-      this.logger.log(`🔍 [DEBUG] Creating producer with kind: ${actualKind}`);
-      this.logger.log(`🔍 [DEBUG] RTP parameters:`, JSON.stringify(rtpParameters, null, 2));
-
-      const producer = await transport.produce({
-        kind: actualKind,
-        rtpParameters,
-      });
-
-      this.logger.log(`🔍 [DEBUG] Producer created:`, {
-        id: producer.id,
-        kind: producer.kind,
-        type: typeof producer
-      });
-
-      this.producers.set(producer.id, producer);
-      // screen 类型在内部也存储为 video，但保留原始 kind 信息
-      const storeKind = kind === 'screen' ? 'video' : kind;
-      this.addProducerToRoomInternal(roomId, producer.id, storeKind, peerId);
-
-      producer.on('transportclose', () => {
-        void this.closeProducer(producer.id);
-      });
-
-      producer.on('@close', () => {
-        this.onProducerClosed(producer);
-      });
-
-      this.logger.log(
-        `Created producer: ${producer.id} (${kind}) for room ${roomId}, peer ${peerId}`,
-      );
-      return producer;
-    } catch (error) {
-      this.logger.error('Failed to create producer', error);
-      throw error;
+    // 记录 peer 的 producer
+    if (!this.peerProducers.has(peerId)) {
+      this.peerProducers.set(peerId, new Set());
     }
+    this.peerProducers.get(peerId)!.add(producer.id);
+
+    producer.on('transportclose', () => {
+      this.closeProducer(producer.id);
+    });
+    producer.on('@close', () => {
+      this.closeProducer(producer.id);
+    });
+    return producer;
   }
 
+  // 创建消费者（从服务器接收媒体流）
   async createConsumer(
     transportId: string,
     producerId: string,
@@ -256,279 +200,214 @@ export class MediasoupService
     roomId: string,
     peerId: string,
     kind: 'audio' | 'video' | 'screen' = 'video',
-  ): Promise<Consumer> {
+  ) {
+    const transport = this.transports.get(transportId);
+    if (!transport) {
+      throw new Error(`Transport ${transportId} not found`);
+    }
+
+    const producer = this.producers.get(producerId);
+    if (!producer) {
+      throw new Error(`Producer ${producerId} not found`);
+    }
+
+    if (!this.router.canConsume({ producerId, rtpCapabilities })) {
+      throw new Error(
+        `Cannot consume producer ${producerId} with given RTP capabilities`,
+      );
+    }
+
+    let consumer;
     try {
-      this.logger.log(`🎥 Creating consumer...`);
-      this.logger.log(`   - Room ID: ${roomId}`);
-      this.logger.log(`   - Peer ID: ${peerId}`);
-      this.logger.log(`   - Transport ID: ${transportId}`);
-      this.logger.log(`   - Producer ID: ${producerId}`);
-      this.logger.log(`   - Kind: ${kind}`);
-      
-      console.log('🔍 [DEBUG] createConsumer called with:', { transportId, producerId, roomId, peerId, kind });
-      
-      const transport = this.transports.get(transportId);
-      if (!transport) {
-        this.logger.error('❌ Transport not found');
-        console.error('❌ [DEBUG] Transport not found:', transportId);
-        console.error('🔍 [DEBUG] Available transports:', Array.from(this.transports.keys()));
-        throw new Error('Transport not found');
-      }
-
-      const producer = this.producers.get(producerId);
-      if (!producer) {
-        this.logger.error('❌ Producer not found');
-        console.error('❌ [DEBUG] Producer not found:', producerId);
-        console.error('🔍 [DEBUG] Available producers:', Array.from(this.producers.keys()));
-        throw new Error('Producer not found');
-      }
-
-      console.log('🔍 [DEBUG] Producer found:', producer);
-      console.log('🔍 [DEBUG] Producer kind:', producer.kind);
-
-      if (!this.router.canConsume({ producerId, rtpCapabilities })) {
-        this.logger.error('❌ Cannot consume');
-        console.error('❌ [DEBUG] Cannot consume, router.canConsume returned false');
-        throw new Error('Cannot consume');
-      }
-
-      // 根据类型决定是否暂停 consumer
-      // 屏幕共享不应该被暂停，普通视频可以暂停
-      // 注意：在 mediasoup 中 producer.kind 只能是 'audio' 或 'video'
-      // 'screen' 是通过参数传递的业务类型，实际也是 video
       const paused = kind === 'video';
-
-      console.log('🔍 [DEBUG] Creating consumer with paused:', paused, 'for kind:', kind);
-
-      const consumer = await transport.consume({
+      consumer = await transport.consume({
         producerId,
         rtpCapabilities,
         paused,
       });
-
-      this.consumers.set(consumer.id, consumer);
-      this.addConsumerToRoomInternal(roomId, consumer.id);
-
-      consumer.on('transportclose', () => {
-        void this.closeConsumer(consumer.id);
-      });
-
-      consumer.on('producerclose', () => {
-        void this.closeConsumer(consumer.id);
-      });
-
-      consumer.on('@close', () => {
-        this.onConsumerClosed(consumer);
-      });
-
-      this.logger.log(`✅ Created consumer: ${consumer.id}`);
-      this.logger.log(`   - Total consumers: ${this.consumers.size}`);
-      return consumer;
     } catch (error) {
-      this.logger.error(`❌ Failed to create consumer`, error);
-      console.error('❌ [DEBUG] Failed to create consumer:', error);
-      throw error;
-    }
-  }
-
-  async pauseProducer(producerId: string): Promise<void> {
-    try {
-      this.logger.log(`⏸️  Pausing producer: ${producerId}`);
-      const producer = this.producers.get(producerId);
-      if (!producer) {
-        throw new Error('Producer not found');
-      }
-
-      await producer.pause();
-      this.logger.log(`✅ Producer paused: ${producerId}`);
-    } catch (error) {
-      this.logger.error(`❌ Failed to pause producer: ${producerId}`, error);
-      throw error;
-    }
-  }
-
-  async resumeProducer(producerId: string): Promise<void> {
-    try {
-      this.logger.log(`▶️  Resuming producer: ${producerId}`);
-      const producer = this.producers.get(producerId);
-      if (!producer) {
-        throw new Error('Producer not found');
-      }
-
-      await producer.resume();
-      this.logger.log(`✅ Producer resumed: ${producerId}`);
-    } catch (error) {
-      this.logger.error(`❌ Failed to resume producer: ${producerId}`, error);
-      throw error;
-    }
-  }
-
-  closeProducer(producerId: string): Promise<void> {
-    try {
-      this.logger.log(`🔴 Closing producer: ${producerId}`);
-      const producer = this.producers.get(producerId);
-      if (!producer) {
-        return Promise.resolve();
-      }
-
-      producer.close();
-      this.producers.delete(producerId);
-      this.logger.log(`✅ Producer closed: ${producerId}`);
-      this.logger.log(`   - Remaining producers: ${this.producers.size}`);
-      return Promise.resolve();
-    } catch (error) {
-      this.logger.error(`❌ Failed to close producer: ${producerId}`, error);
-      return Promise.reject(
-        error instanceof Error ? error : new Error(String(error)),
+      this.logger.error(
+        `Failed to create consumer for producer ${producerId}:`,
+        error,
+      );
+      throw new Error(
+        `Failed to create consumer: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
     }
-  }
 
-  async pauseConsumer(consumerId: string): Promise<void> {
-    try {
-      this.logger.log(`⏸️  Pausing consumer: ${consumerId}`);
-      const consumer = this.consumers.get(consumerId);
-      if (!consumer) {
-        throw new Error('Consumer not found');
-      }
+    // 只有在成功创建后才添加到 Map
+    this.consumers.set(consumer.id, consumer);
+    this.addConsumerToRoomInternal(roomId, consumer.id);
 
-      await consumer.pause();
-      this.logger.log(`✅ Consumer paused: ${consumerId}`);
-    } catch (error) {
-      this.logger.error(`❌ Failed to pause consumer: ${consumerId}`, error);
-      throw error;
+    // 记录 peer 的 consumer
+    if (!this.peerConsumers.has(peerId)) {
+      this.peerConsumers.set(peerId, new Set());
     }
-  }
+    this.peerConsumers.get(peerId)!.add(consumer.id);
 
-  async resumeConsumer(consumerId: string): Promise<void> {
+    consumer.on('transportclose', () => {
+      this.closeConsumer(consumer.id);
+    });
+    consumer.on('producerclose', () => {
+      this.closeConsumer(consumer.id);
+    });
+
     try {
-      this.logger.log(`▶️  Resuming consumer: ${consumerId}`);
-      const consumer = this.consumers.get(consumerId);
-      if (!consumer) {
-        throw new Error('Consumer not found');
-      }
-
       await consumer.resume();
-      this.logger.log(`✅ Consumer resumed: ${consumerId}`);
     } catch (error) {
-      this.logger.error(`❌ Failed to resume consumer: ${consumerId}`, error);
-      throw error;
-    }
-  }
-
-  closeConsumer(consumerId: string): Promise<void> {
-    try {
-      const consumer = this.consumers.get(consumerId);
-      if (!consumer) {
-        return Promise.resolve();
-      }
-
-      consumer.close();
-      this.consumers.delete(consumerId);
-      this.logger.log(`Closed consumer: ${consumerId}`);
-      return Promise.resolve();
-    } catch (error) {
-      this.logger.error('Failed to close consumer', error);
-      return Promise.reject(
-        error instanceof Error ? error : new Error(String(error)),
+      this.logger.error(`Failed to resume consumer ${consumer.id}:`, error);
+      // 如果 resume 失败，清理 consumer
+      this.closeConsumer(consumer.id);
+      throw new Error(
+        `Failed to resume consumer: ${error instanceof Error ? error.message : 'Unknown error'}`,
       );
     }
+
+    return consumer;
   }
 
-  getRouterRtpCapabilities(): Promise<RtpCapabilities> {
-    return Promise.resolve(this.router.rtpCapabilities);
+  // 暂停消费者（停止接收媒体流）
+  async pauseConsumer(consumerId: string) {
+    const consumer = this.consumers.get(consumerId);
+    if (!consumer) throw new Error('Consumer not found');
+    await consumer.pause();
   }
 
-  private closeTransport(transportId: string): void {
-    const transport = this.transports.get(transportId);
-    if (transport) {
-      transport.close();
-      this.transports.delete(transportId);
-    }
+  // 恢复消费者（继续接收媒体流）
+  async resumeConsumer(consumerId: string) {
+    const consumer = this.consumers.get(consumerId);
+    if (!consumer) throw new Error('Consumer not found');
+    await consumer.resume();
   }
 
-  private cleanup(): void {
-    this.logger.log('========================================');
-    this.logger.log('🧹 Cleaning up mediasoup resources...');
-    this.logger.log('========================================');
-    
-    this.logger.log(`   - Closing ${this.consumers.size} consumers...`);
-    for (const consumer of this.consumers.values()) {
-      consumer.close();
-    }
-    this.consumers.clear();
+  // 关闭消费者（停止并清理媒体流）
+  closeConsumer(consumerId: string): Promise<void> {
+    return new Promise((resolve) => {
+      const consumer = this.consumers.get(consumerId);
+      if (consumer) {
+        try {
+          consumer.close();
+        } catch (error) {
+          this.logger.error(`Error closing consumer ${consumerId}:`, error);
+        }
+        this.consumers.delete(consumerId);
 
-    this.logger.log(`   - Closing ${this.producers.size} producers...`);
-    for (const producer of this.producers.values()) {
-      producer.close();
-    }
-    this.producers.clear();
-
-    this.logger.log(`   - Closing ${this.transports.size} transports...`);
-    for (const transport of this.transports.values()) {
-      transport.close();
-    }
-    this.transports.clear();
-
-    this.logger.log(`   - Closing router...`);
-    if (this.router) {
-      this.router.close();
-    }
-
-    this.logger.log(`   - Closing worker...`);
-    if (this.worker) {
-      this.worker.close();
-    }
-
-    this.logger.log('========================================');
-    this.logger.log('✅ Mediasoup cleanup completed');
-    this.logger.log('========================================');
-  }
-
-  onWorkerClosed(): void {
-    this.logger.warn('⚠️  Worker closed');
-  }
-
-  onRouterClosed(): void {
-    this.logger.warn('⚠️  Router closed');
-  }
-
-  onTransportClosed(transport: Transport): void {
-    this.logger.log(`🔌 Transport closed: ${transport.id}`);
-    this.transports.delete(transport.id);
-
-    const peerId = this.transportPeers.get(transport.id);
-    if (peerId) {
-      this.transportPeers.delete(transport.id);
-      const roomId = this.peerRooms.get(peerId);
-      if (roomId) {
-        const room = this.rooms.get(roomId);
-        if (room) {
-          room.transports.delete(transport.id);
+        // 从 peer 记录中移除
+        for (const [peerId, consumerIds] of this.peerConsumers.entries()) {
+          if (consumerIds.has(consumerId)) {
+            consumerIds.delete(consumerId);
+            if (consumerIds.size === 0) {
+              this.peerConsumers.delete(peerId);
+            }
+            break;
+          }
         }
       }
-    }
+      resolve();
+    });
   }
 
+  // 暂停生产者（停止发送媒体流）
+  async pauseProducer(producerId: string) {
+    const producer = this.producers.get(producerId);
+    if (!producer) throw new Error('Producer not found');
+    await producer.pause();
+  }
+
+  // 恢复生产者（继续发送媒体流）
+  async resumeProducer(producerId: string) {
+    const producer = this.producers.get(producerId);
+    if (!producer) throw new Error('Producer not found');
+    await producer.resume();
+  }
+
+  // 关闭生产者（停止并清理媒体流）
+  closeProducer(producerId: string): Promise<void> {
+    return new Promise((resolve) => {
+      const producer = this.producers.get(producerId);
+      if (producer) {
+        try {
+          producer.close();
+        } catch (error) {
+          this.logger.error(`Error closing producer ${producerId}:`, error);
+        }
+        this.producers.delete(producerId);
+
+        // 从 peer 记录中移除
+        for (const [peerId, producerIds] of this.peerProducers.entries()) {
+          if (producerIds.has(producerId)) {
+            producerIds.delete(producerId);
+            if (producerIds.size === 0) {
+              this.peerProducers.delete(peerId);
+            }
+            break;
+          }
+        }
+      }
+      resolve();
+    });
+  }
+
+  // 清理资源（关闭 Worker）
+  cleanup() {
+    this.worker?.close();
+  }
+
+  // 传输通道关闭回调
+  onTransportClosed(transport: Transport): void {
+    this.transports.delete(transport.id);
+  }
+
+  // 生产者关闭回调
   onProducerClosed(producer: Producer): void {
-    this.logger.log(`🎬 Producer closed: ${producer.id}`);
     this.producers.delete(producer.id);
-
-    for (const room of this.rooms.values()) {
-      room.producers.delete(producer.id);
-    }
   }
 
+  // 消费者关闭回调
   onConsumerClosed(consumer: Consumer): void {
-    this.logger.log(`🎥 Consumer closed: ${consumer.id}`);
     this.consumers.delete(consumer.id);
-
-    for (const room of this.rooms.values()) {
-      room.consumers.delete(consumer.id);
-    }
   }
 
-  // Room management methods
+  // Worker关闭回调
+  onWorkerClosed(worker: Worker): void {
+    this.logger.log('Worker closed');
+  }
+
+  // Router关闭回调
+  onRouterClosed(router: Router): void {
+    this.logger.log('Router closed');
+  }
+
+  // 获取消费者的生产者ID
+  getConsumerProducerId(consumerId: string): string | undefined {
+    const consumer = this.consumers.get(consumerId);
+    return consumer?.producerId;
+  }
+
+  // 添加传输通道到房间
+  private addTransportToRoom(roomId: string, transportId: string) {
+    const room = this.getOrCreateRoom(roomId);
+    room.transports.add(transportId);
+  }
+
+  // 添加生产者到房间（内部方法）
+  private addProducerToRoomInternal(
+    roomId: string,
+    producerId: string,
+    kind: 'audio' | 'video' | 'screen',
+    peerId: string = '',
+  ) {
+    const room = this.getOrCreateRoom(roomId);
+    room.producers.set(producerId, { producerId, kind, peerId });
+  }
+
+  // 添加消费者到房间（内部方法）
+  private addConsumerToRoomInternal(roomId: string, consumerId: string) {
+    const room = this.getOrCreateRoom(roomId);
+    room.consumers.add(consumerId);
+  }
+
+  // 获取或创建房间
   private getOrCreateRoom(roomId: string): RoomInfo {
     let room = this.rooms.get(roomId);
     if (!room) {
@@ -544,75 +423,51 @@ export class MediasoupService
     return room;
   }
 
-  private addTransportToRoom(roomId: string, transportId: string): void {
-    const room = this.getOrCreateRoom(roomId);
-    room.transports.add(transportId);
-  }
-
-  private addProducerToRoomInternal(roomId: string, producerId: string, kind: 'audio' | 'video' | 'screen', peerId: string = ''): void {
-    const room = this.getOrCreateRoom(roomId);
-    // 存储时保留原始 kind（包括 'screen'），因为前端需要知道业务类型
-    room.producers.set(producerId, { producerId, kind, peerId });
-  }
-
-  private addConsumerToRoomInternal(roomId: string, consumerId: string): void {
-    const room = this.getOrCreateRoom(roomId);
-    room.consumers.add(consumerId);
-  }
-
-  // Public methods for gateway
-  addProducerToRoom(roomId: string, producerId: string, kind: 'audio' | 'video' | 'screen', peerId: string): void {
+  // 添加生产者到房间（公开方法）
+  addProducerToRoom(
+    roomId: string,
+    producerId: string,
+    kind: 'audio' | 'video' | 'screen',
+    peerId: string,
+  ) {
     const room = this.getOrCreateRoom(roomId);
     room.producers.set(producerId, { producerId, kind, peerId });
-    
-    console.log('🔍 [DEBUG] addProducerToRoom called with:', { roomId, producerId, kind, peerId });
-    console.log('🔍 [DEBUG] Current producers in map:', Array.from(this.producers.keys()));
-    console.log('🔍 [DEBUG] Producer exists in map:', this.producers.has(producerId));
-    
-    // 检查 producer 是否存在于 this.producers Map 中
-    // 如果不存在，这可能是通过 screen-share-started 事件通知的
-    // 我们需要确保它存在，否则其他用户无法创建 consumer
+
     if (!this.producers.has(producerId)) {
-      this.logger.warn(`⚠️ Producer ${producerId} not found in producers map, creating placeholder`);
-      // 创建一个占位符 producer 对象，确保 consumer 创建时能找到它
-      // 注意：这只是一个临时解决方案，更好的做法是确保所有 producer 都通过 createProducer 方法创建
       this.producers.set(producerId, {
         id: producerId,
         kind: kind as 'audio' | 'video',
         closed: false,
         close: () => {
           this.producers.delete(producerId);
-        }
+        },
       } as any);
-      
-      console.log('🔍 [DEBUG] Created placeholder producer for:', producerId);
     }
-    
-    this.logger.log(`📤 Producer ${producerId} (${kind}) added to room ${roomId} by ${peerId}`);
   }
 
-  removeProducerFromRoom(roomId: string, producerId: string): void {
+  // 从房间移除生产者
+  removeProducerFromRoom(roomId: string, producerId: string) {
     const room = this.rooms.get(roomId);
     if (room) {
       room.producers.delete(producerId);
-      this.logger.log(`📤 Producer ${producerId} removed from room ${roomId}`);
     }
   }
 
-  addConsumerToRoom(roomId: string, consumerId: string): void {
+  // 添加消费者到房间（公开方法）
+  addConsumerToRoom(roomId: string, consumerId: string) {
     const room = this.getOrCreateRoom(roomId);
     room.consumers.add(consumerId);
-    this.logger.log(`📥 Consumer ${consumerId} added to room ${roomId}`);
   }
 
-  removeConsumerFromRoom(roomId: string, consumerId: string): void {
+  // 从房间移除消费者
+  removeConsumerFromRoom(roomId: string, consumerId: string) {
     const room = this.rooms.get(roomId);
     if (room) {
       room.consumers.delete(consumerId);
-      this.logger.log(`📥 Consumer ${consumerId} removed from room ${roomId}`);
     }
   }
 
+  // 获取房间信息（查看房间内的参与者、传输通道、生产者和消费者）
   getRoomInfo(roomId: string): Promise<RoomInfoDto> {
     const room = this.rooms.get(roomId);
     if (!room) {
@@ -634,26 +489,73 @@ export class MediasoupService
     });
   }
 
-  joinRoom(roomId: string, peerId: string): void {
+  // 加入房间（用户加入面试房间）
+  joinRoom(roomId: string, peerId: string) {
     const room = this.getOrCreateRoom(roomId);
     room.peers.add(peerId);
     this.peerRooms.set(peerId, roomId);
-    this.logger.log(`👤 Peer ${peerId} joined room ${roomId}`);
-    this.logger.log(`   - Room ${roomId} now has ${room.peers.size} peer(s)`);
+    this.logger.log(`Peer ${peerId} joined room ${roomId}`);
   }
 
-  leaveRoom(roomId: string, peerId: string): void {
+  // 离开房间（用户离开面试房间）
+  leaveRoom(roomId: string, peerId: string) {
+    this.cleanupPeerResources(peerId);
+
     const room = this.rooms.get(roomId);
     if (room) {
       room.peers.delete(peerId);
       if (room.peers.size === 0) {
         this.rooms.delete(roomId);
-        this.logger.log(`🗑️  Room ${roomId} deleted (no peers left)`);
-      } else {
-        this.logger.log(`👤 Peer ${peerId} left room ${roomId}`);
-        this.logger.log(`   - Room ${roomId} now has ${room.peers.size} peer(s)`);
       }
     }
     this.peerRooms.delete(peerId);
+  }
+
+  // 清理 peer 的所有资源（Transport、Producer、Consumer）
+  async cleanupPeerResources(peerId: string): Promise<void> {
+    this.logger.log(`Cleaning up resources for peer ${peerId}`);
+
+    // 关闭所有 Producers
+    const producerIds = this.peerProducers.get(peerId);
+    if (producerIds) {
+      for (const producerId of Array.from(producerIds)) {
+        await this.closeProducer(producerId);
+      }
+      this.peerProducers.delete(peerId);
+    }
+
+    // 关闭所有 Consumers
+    const consumerIds = this.peerConsumers.get(peerId);
+    if (consumerIds) {
+      for (const consumerId of Array.from(consumerIds)) {
+        await this.closeConsumer(consumerId);
+      }
+      this.peerConsumers.delete(peerId);
+    }
+
+    // 关闭所有 Transports
+    const transportIds = this.peerTransports.get(peerId);
+    if (transportIds) {
+      for (const transportId of Array.from(transportIds)) {
+        const transport = this.transports.get(transportId);
+        if (transport) {
+          try {
+            transport.close();
+          } catch (error) {
+            this.logger.error(`Error closing transport ${transportId}:`, error);
+          }
+          this.transports.delete(transportId);
+          this.transportPeers.delete(transportId);
+        }
+      }
+      this.peerTransports.delete(peerId);
+    }
+
+    this.logger.log(`Resources cleaned up for peer ${peerId}`);
+  }
+
+  // 根据 peerId 获取房间 ID
+  getRoomIdByPeerId(peerId: string): string | undefined {
+    return this.peerRooms.get(peerId);
   }
 }

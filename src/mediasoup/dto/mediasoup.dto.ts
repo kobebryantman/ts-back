@@ -1,4 +1,8 @@
-import type { DtlsParameters, RtpParameters, RtpCapabilities } from 'mediasoup/types';
+import type {
+  DtlsParameters,
+  RtpParameters,
+  RtpCapabilities,
+} from 'mediasoup/types';
 
 export interface CreateTransportDto {
   transportType: 'webRtc' | 'plain';

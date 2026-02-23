@@ -62,7 +62,7 @@ interface ScreenShareStoppedDto {
 
 @WebSocketGateway({
   cors: {
-    origin: '*',
+    origin: process.env.FRONTEND_URL || 'http://localhost:5173',
     methods: ['GET', 'POST'],
     credentials: true,
   },
@@ -74,31 +74,75 @@ export class MediasoupGateway
   server: Server;
 
   private readonly logger = new Logger(MediasoupGateway.name);
+  // 记录 client 和 peerId 的映射关系
+  private clientToPeer = new Map<string, string>(); // clientId -> peerId
+  private peerToClient = new Map<string, string>(); // peerId -> clientId
 
   constructor(private readonly mediasoupService: MediasoupService) {}
 
+  // WebSocket连接建立回调
   handleConnection(client: Socket) {
     this.logger.log('========================================');
     this.logger.log('🔗 New WebSocket connection established');
     this.logger.log(`   - Client ID: ${client.id}`);
     this.logger.log(`   - IP Address: ${client.handshake.address}`);
-    this.logger.log(`   - User Agent: ${client.handshake.headers['user-agent'] || 'Unknown'}`);
+    this.logger.log(
+      `   - User Agent: ${client.handshake.headers['user-agent'] || 'Unknown'}`,
+    );
     this.logger.log('========================================');
   }
 
-  handleDisconnect(client: Socket) {
+  // WebSocket连接断开回调
+  async handleDisconnect(client: Socket) {
     this.logger.log('========================================');
     this.logger.log('🔌 WebSocket connection closed');
     this.logger.log(`   - Client ID: ${client.id}`);
+
+    // 查找对应的 peerId
+    const peerId = this.clientToPeer.get(client.id);
+    if (peerId) {
+      this.logger.log(`   - Peer ID: ${peerId}`);
+
+      // 获取房间 ID
+      const roomId = this.mediasoupService.getRoomIdByPeerId(peerId);
+      if (roomId) {
+        this.logger.log(`   - Room ID: ${roomId}`);
+
+        // 清理所有资源
+        await this.mediasoupService.cleanupPeerResources(peerId);
+
+        // 从房间移除
+        this.mediasoupService.leaveRoom(roomId, peerId);
+
+        // 通知房间内其他用户
+        this.server.to(roomId).emit('user-left', {
+          roomId,
+          peerId,
+        });
+
+        // 发送日志
+        this.sendServerLog(roomId, `用户 ${peerId} 断开连接`, 'warn');
+      }
+
+      // 清理映射关系
+      this.clientToPeer.delete(client.id);
+      this.peerToClient.delete(peerId);
+    }
+
     this.logger.log('========================================');
   }
 
+  // 加入房间（用户加入面试房间）
   @SubscribeMessage('join-room')
-  handleJoinRoom(
+  async handleJoinRoom(
     @MessageBody() data: JoinRoomDto,
     @ConnectedSocket() client: Socket,
   ) {
     const { roomId, peerId } = data;
+
+    // 记录 client 和 peerId 的映射
+    this.clientToPeer.set(client.id, peerId);
+    this.peerToClient.set(peerId, client.id);
 
     client.join(roomId);
     this.mediasoupService.joinRoom(roomId, peerId);
@@ -114,12 +158,13 @@ export class MediasoupGateway
     });
 
     // 向加入者发送房间内现有参与者列表
-    const roomInfo = this.mediasoupService.getRoomInfo(roomId);
+    const roomInfo = await this.mediasoupService.getRoomInfo(roomId);
     client.emit('room-info', roomInfo);
   }
 
+  // 离开房间（用户离开面试房间）
   @SubscribeMessage('leave-room')
-  handleLeaveRoom(
+  async handleLeaveRoom(
     @MessageBody() data: LeaveRoomDto,
     @ConnectedSocket() client: Socket,
   ) {
@@ -132,7 +177,16 @@ export class MediasoupGateway
     this.logger.log(`   - Peer ID: ${peerId}`);
 
     client.leave(roomId);
+
+    // 清理所有资源
+    await this.mediasoupService.cleanupPeerResources(peerId);
+
+    // 从房间移除
     this.mediasoupService.leaveRoom(roomId, peerId);
+
+    // 清理映射关系
+    this.clientToPeer.delete(client.id);
+    this.peerToClient.delete(peerId);
 
     // 发送日志到前端
     this.sendServerLog(roomId, `用户 ${peerId} 离开了房间`, 'info');
@@ -146,6 +200,7 @@ export class MediasoupGateway
     this.logger.log('========================================');
   }
 
+  // 生产者创建事件处理（媒体流开始发送）
   @SubscribeMessage('producer-created')
   handleProducerCreated(@MessageBody() data: ProducerCreatedDto) {
     const { roomId, peerId, producerId, kind } = data;
@@ -168,10 +223,13 @@ export class MediasoupGateway
       kind,
     });
 
-    this.logger.log(`✅ Producer ${producerId} (${kind}) created by ${peerId} in room ${roomId}`);
+    this.logger.log(
+      `✅ Producer ${producerId} (${kind}) created by ${peerId} in room ${roomId}`,
+    );
     this.logger.log('========================================');
   }
 
+  // 生产者关闭事件处理（媒体流停止发送）
   @SubscribeMessage('producer-closed')
   handleProducerClosed(@MessageBody() data: ProducerClosedDto) {
     const { roomId, peerId, producerId } = data;
@@ -192,10 +250,13 @@ export class MediasoupGateway
       producerId,
     });
 
-    this.logger.log(`✅ Producer ${producerId} closed by ${peerId} in room ${roomId}`);
+    this.logger.log(
+      `✅ Producer ${producerId} closed by ${peerId} in room ${roomId}`,
+    );
     this.logger.log('========================================');
   }
 
+  // 消费者创建事件处理（媒体流开始接收）
   @SubscribeMessage('consumer-created')
   handleConsumerCreated(@MessageBody() data: ConsumerCreatedDto) {
     const { roomId, peerId, consumerId, producerId, kind } = data;
@@ -217,10 +278,13 @@ export class MediasoupGateway
       kind,
     });
 
-    this.logger.log(`✅ Consumer ${consumerId} (${kind}) created by ${peerId} in room ${roomId}`);
+    this.logger.log(
+      `✅ Consumer ${consumerId} (${kind}) created by ${peerId} in room ${roomId}`,
+    );
     this.logger.log('========================================');
   }
 
+  // 消费者关闭事件处理（媒体流停止接收）
   @SubscribeMessage('consumer-closed')
   handleConsumerClosed(@MessageBody() data: ConsumerClosedDto) {
     const { roomId, peerId, consumerId } = data;
@@ -230,20 +294,27 @@ export class MediasoupGateway
     this.logger.log(`   - Peer ID: ${peerId}`);
     this.logger.log(`   - Consumer ID: ${consumerId}`);
 
+    // 获取 consumer 对应的 producerId
+    const producerId = this.mediasoupService.getConsumerProducerId(consumerId);
+
     this.mediasoupService.removeConsumerFromRoom(roomId, consumerId);
 
     this.server.to(roomId).emit('consumer-closed', {
       roomId,
       peerId,
       consumerId,
+      producerId,
     });
 
-    this.logger.log(`✅ Consumer ${consumerId} closed by ${peerId} in room ${roomId}`);
+    this.logger.log(
+      `✅ Consumer ${consumerId} (producer: ${producerId}) closed by ${peerId} in room ${roomId}`,
+    );
     this.logger.log('========================================');
   }
 
   // ==================== 屏幕共享事件处理 ====================
 
+  // 屏幕共享开始事件处理
   @SubscribeMessage('screen-share-started')
   handleScreenShareStarted(@MessageBody() data: ScreenShareStartedDto) {
     const { roomId, peerId, producerId } = data;
@@ -252,11 +323,13 @@ export class MediasoupGateway
     this.logger.log(`   - Room ID: ${roomId}`);
     this.logger.log(`   - Peer ID: ${peerId}`);
     this.logger.log(`   - Producer ID: ${producerId}`);
-    
-    console.log('🔍 [DEBUG] screen-share-started event received:', data);
-    console.log('🔍 [DEBUG] Calling addProducerToRoom with:', { roomId, producerId, kind: 'screen', peerId });
 
-    this.mediasoupService.addProducerToRoom(roomId, producerId, 'screen', peerId);
+    this.mediasoupService.addProducerToRoom(
+      roomId,
+      producerId,
+      'screen',
+      peerId,
+    );
 
     // 发送日志到前端
     this.sendServerLog(roomId, `用户 ${peerId} 开始屏幕共享`, 'info');
@@ -271,6 +344,7 @@ export class MediasoupGateway
     this.logger.log('========================================');
   }
 
+  // 屏幕共享停止事件处理
   @SubscribeMessage('screen-share-stopped')
   handleScreenShareStopped(@MessageBody() data: ScreenShareStoppedDto) {
     const { roomId, peerId } = data;
@@ -305,7 +379,11 @@ export class MediasoupGateway
 
   // ==================== 日志方法 ====================
 
-  sendServerLog(roomId: string, message: string, type: 'info' | 'success' | 'error' | 'warn' = 'info'): void {
+  sendServerLog(
+    roomId: string,
+    message: string,
+    type: 'info' | 'success' | 'error' | 'warn' = 'info',
+  ): void {
     const logData = {
       message,
       type,
@@ -314,7 +392,10 @@ export class MediasoupGateway
     this.server.to(roomId).emit('server-log', logData);
   }
 
-  sendServerLogToAll(message: string, type: 'info' | 'success' | 'error' | 'warn' = 'info'): void {
+  sendServerLogToAll(
+    message: string,
+    type: 'info' | 'success' | 'error' | 'warn' = 'info',
+  ): void {
     const logData = {
       message,
       type,
